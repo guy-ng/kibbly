@@ -1,0 +1,78 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // ─── Helper functions ─────────────────────────────────────
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isImageType() {
+      return request.resource.contentType.matches('image/.*');
+    }
+
+    function isVideoType() {
+      return request.resource.contentType.matches('video/.*');
+    }
+
+    // Max 10MB for photos
+    function isUnderPhotoLimit() {
+      return request.resource.size < 10 * 1024 * 1024;
+    }
+
+    // Max 50MB for videos
+    function isUnderVideoLimit() {
+      return request.resource.size < 50 * 1024 * 1024;
+    }
+
+    // Check custom claim for family membership
+    // (Set by Cloud Functions when user joins/creates family)
+    function isInFamily(familyId) {
+      return isAuthenticated() &&
+        request.auth.token.familyId == familyId;
+    }
+
+    // ─── Avatar uploads ───────────────────────────────────────
+    // Path: avatars/{userId}/{filename}
+    match /avatars/{userId}/{allPaths=**} {
+      // Anyone authenticated can read avatars (they're semi-public)
+      allow read: if isAuthenticated();
+
+      // Only the user can upload their own avatar
+      allow write: if isAuthenticated() &&
+        request.auth.uid == userId &&
+        isImageType() &&
+        isUnderPhotoLimit();
+    }
+
+    // ─── Family photos ────────────────────────────────────────
+    // Path: families/{familyId}/{allPaths=**}
+    match /families/{familyId}/{allPaths=**} {
+      // Only family members can read family photos
+      allow read: if isInFamily(familyId);
+
+      // Only family members can upload to their family's folder
+      allow write: if isInFamily(familyId) &&
+        ((isImageType() && isUnderPhotoLimit()) ||
+         (isVideoType() && isUnderVideoLimit()));
+    }
+
+    // ─── Task proof uploads ───────────────────────────────────
+    // Path: proofs/{familyId}/{taskId}/{filename}
+    match /proofs/{familyId}/{taskId}/{allPaths=**} {
+      // Only family members can read proofs
+      allow read: if isInFamily(familyId);
+
+      // Only family members can upload proofs
+      allow write: if isInFamily(familyId) &&
+        ((isImageType() && isUnderPhotoLimit()) ||
+         (isVideoType() && isUnderVideoLimit()));
+    }
+
+    // ─── Deny everything else ─────────────────────────────────
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,193 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─── Helper functions ─────────────────────────────────────
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if user is a member of the given family
+    function isFamilyMember(familyId) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.familyId == familyId;
+    }
+
+    // Check if user is an admin of the given family
+    function isFamilyAdmin(familyId) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/families/$(familyId)) &&
+        get(/databases/$(database)/documents/families/$(familyId)).data.adminId == request.auth.uid;
+    }
+
+    // ─── Users ────────────────────────────────────────────────
+    match /users/{userId} {
+      // Users can only read/write their own profile
+      allow read, write: if isOwner(userId);
+    }
+
+    // ─── Families ─────────────────────────────────────────────
+    match /families/{familyId} {
+      // Any authenticated user can create a family
+      allow create: if isAuthenticated();
+
+      // Family members can read family data
+      allow read: if isFamilyMember(familyId);
+
+      // Only the admin can update family settings
+      allow update: if isFamilyAdmin(familyId);
+
+      // Only the admin can delete the family
+      allow delete: if isFamilyAdmin(familyId);
+    }
+
+    // NOTE: Invite code lookups are now handled by the
+    // lookupFamilyByInviteCode Cloud Function.
+    // The broken `request.query.limit` rule has been removed.
+
+    // ─── Members ──────────────────────────────────────────────
+    match /members/{memberId} {
+      // Family members can read all members in their family
+      allow read: if isAuthenticated() &&
+        isFamilyMember(resource.data.familyId);
+
+      // Authenticated users can create a member (joining a family)
+      // - Must set their own userId
+      // - Cannot set role to admin (enforced by Cloud Function, but also here)
+      allow create: if isAuthenticated() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.role != 'admin';
+
+      // Members can update their own record; admins can update any member
+      // - Only admins can change the role field
+      allow update: if isAuthenticated() && (
+        (resource.data.userId == request.auth.uid &&
+         request.resource.data.role == resource.data.role) ||
+        isFamilyAdmin(resource.data.familyId)
+      );
+
+      // Only admins can delete members
+      allow delete: if isAuthenticated() &&
+        isFamilyAdmin(resource.data.familyId);
+    }
+
+    // ─── Tasks ────────────────────────────────────────────────
+    match /tasks/{taskId} {
+      // Family members can read tasks in their family
+      allow read: if isAuthenticated() &&
+        isFamilyMember(resource.data.familyId);
+
+      // Family members can create tasks
+      allow create: if isAuthenticated() &&
+        isFamilyMember(request.resource.data.familyId) &&
+        request.resource.data.createdById == request.auth.uid;
+
+      // Family members can update tasks (claim, complete, etc.)
+      // - Points cannot be changed after creation (only by admin)
+      // - familyId cannot be changed
+      allow update: if isAuthenticated() &&
+        isFamilyMember(resource.data.familyId) &&
+        request.resource.data.familyId == resource.data.familyId && (
+          // Admin can change anything
+          isFamilyAdmin(resource.data.familyId) ||
+          // Regular members cannot change points
+          request.resource.data.points == resource.data.points
+        );
+
+      // Only admins or the task creator can delete tasks
+      allow delete: if isAuthenticated() && (
+        resource.data.createdById == request.auth.uid ||
+        isFamilyAdmin(resource.data.familyId)
+      );
+    }
+
+    // ─── Rewards ──────────────────────────────────────────────
+    match /rewards/{rewardId} {
+      // Family members can read rewards
+      allow read: if isAuthenticated() &&
+        isFamilyMember(resource.data.familyId);
+
+      // Only admins can create rewards
+      allow create: if isAuthenticated() &&
+        isFamilyAdmin(request.resource.data.familyId);
+
+      // Only admins can update/delete rewards
+      allow update, delete: if isAuthenticated() &&
+        isFamilyAdmin(resource.data.familyId);
+    }
+
+    // ─── Redemptions ──────────────────────────────────────────
+    match /redemptions/{redemptionId} {
+      // Family members can read redemptions
+      allow read: if isAuthenticated() &&
+        isFamilyMember(resource.data.familyId);
+
+      // Members can create redemptions (purchase rewards)
+      // - Must be a family member
+      // - Must be creating redemption for themselves (memberId ownership)
+      // - pointsSpent is validated by Cloud Function
+      allow create: if isAuthenticated() &&
+        isFamilyMember(request.resource.data.familyId) &&
+        get(/databases/$(database)/documents/members/$(request.resource.data.memberId)).data.userId == request.auth.uid;
+
+      // Only admins can update redemptions (approve/reject)
+      allow update: if isAuthenticated() &&
+        isFamilyAdmin(resource.data.familyId);
+
+      // Only admins can delete redemptions
+      allow delete: if isAuthenticated() &&
+        isFamilyAdmin(resource.data.familyId);
+    }
+
+    // ─── Tips ─────────────────────────────────────────────────
+    match /tips/{tipId} {
+      // Family members can read tips in their family
+      allow read: if isAuthenticated() &&
+        isFamilyMember(resource.data.familyId);
+
+      // Only the system (via transactions) should create tips,
+      // but allow authenticated members to create for their family
+      allow create: if isAuthenticated() &&
+        isFamilyMember(request.resource.data.familyId) &&
+        request.resource.data.senderId == request.auth.uid;
+
+      // Tips are immutable
+      allow update, delete: if false;
+    }
+
+    // ─── Member Achievements ──────────────────────────────────
+    match /memberAchievements/{achievementId} {
+      // Only family members can read achievements (scoped by familyId check via member)
+      allow read: if isAuthenticated() &&
+        exists(/databases/$(database)/documents/members/$(resource.data.memberId)) &&
+        isFamilyMember(
+          get(/databases/$(database)/documents/members/$(resource.data.memberId)).data.familyId
+        );
+
+      // Only family members can create (validated by Cloud Function)
+      allow create: if isAuthenticated() &&
+        exists(/databases/$(database)/documents/members/$(request.resource.data.memberId)) &&
+        isFamilyMember(
+          get(/databases/$(database)/documents/members/$(request.resource.data.memberId)).data.familyId
+        );
+
+      // Achievements are immutable
+      allow update, delete: if false;
+    }
+
+    // ─── Achievements (template definitions) ──────────────────
+    match /achievements/{achievementId} {
+      // Anyone authenticated can read achievement definitions
+      allow read: if isAuthenticated();
+
+      // Only via admin SDK / server
+      allow write: if false;
+    }
+  }
+}
